@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>Alice Chess — Two Boards (Castling / En passant / Promotion / Flip)</title>
+  <!-- Tailwind (CDN) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- React 18 UMD + Babel Standalone -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    /* スマホでも押しやすい大きさに自動調整 */
+    .sq { width: clamp(40px, 10.5vw, 64px); height: clamp(40px, 10.5vw, 64px); }
+    .no-select { -webkit-user-select: none; user-select: none; }
+  </style>
+</head>
+<body class="bg-emerald-50 min-h-screen no-select">
+  <div id="error" class="hidden bg-red-100 text-red-800 p-3 m-2 rounded text-sm"></div>
+  <div id="root" class="p-2"></div>
+
+  <script>
+    // 画面にエラーを出す（真っ白対策）
+    window.addEventListener('error', (e) => {
+      const box = document.getElementById('error');
+      box.textContent = 'Runtime error: ' + (e.message || e.error);
+      box.classList.remove('hidden');
+    });
+  </script>
+
+  <script type="text/babel" data-presets="env,react">
+const { useEffect, useMemo, useState } = React;
+
+/* ===== 基本定義 ===== */
+const UNICODE = { p:{w:"♙",b:"♟"}, n:{w:"♘",b:"♞"}, b:{w:"♗",b:"♝"}, r:{w:"♖",b:"♜"}, q:{w:"♕",b:"♛"}, k:{w:"♔",b:"♚"} };
+const PIECE_VALUE = { p:100, n:320, b:330, r:500, q:900, k:20000 };
+const KN = [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]];
+const BD = [[-1,-1],[-1,1],[1,-1],[1,1]];
+const RD = [[-1,0],[1,0],[0,-1],[0,1]];
+const files = "abcdefgh";
+const inB = (r,c)=>r>=0&&r<8&&c>=0&&c<8;
+const otherB = (id)=>id==="A"?"B":"A";
+const algebra = (sq)=>files[sq.c]+(8-sq.r);
+
+let NEXT_ID=1;
+const make=(t,c)=>({t,c,id:NEXT_ID++});
+
+function cloneBoards(b){ return {A:b.A.map(r=>r.slice()), B:b.B.map(r=>r.slice())}; }
+function initBoards(){
+  const e = Array.from({length:8},()=>Array(8).fill(null)), A=e.map(r=>r.slice()), B=e.map(r=>r.slice());
+  // black
+  A[0][0]=make("r","b");A[0][1]=make("n","b");A[0][2]=make("b","b");A[0][3]=make("q","b");A[0][4]=make("k","b");A[0][5]=make("b","b");A[0][6]=make("n","b");A[0][7]=make("r","b");
+  for(let c=0;c<8;c++)A[1][c]=make("p","b");
+  // white
+  for(let c=0;c<8;c++)A[6][c]=make("p","w");
+  A[7][0]=make("r","w");A[7][1]=make("n","w");A[7][2]=make("b","w");A[7][3]=make("q","w");A[7][4]=make("k","w");A[7][5]=make("b","w");A[7][6]=make("n","w");A[7][7]=make("r","w");
+  return {A,B};
+}
+
+/* ===== 攻撃/チェック ===== */
+function findKing(boards,color){
+  for(const id of ["A","B"])for(let r=0;r<8;r++)for(let c=0;c<8;c++){
+    const p=boards[id][r][c]; if(p&&p.c===color&&p.t==="k") return {board:id,sq:{r,c},id:p.id};
+  }
+  return null;
+}
+function isAtt(boards,board,target,by){
+  const g=boards[board];
+  for(const [dr,dc] of KN){const r=target.r+dr,c=target.c+dc;if(inB(r,c)){const p=g[r][c]; if(p&&p.c===by&&p.t==="n")return true;}}
+  for(const [dr,dc] of RD){let r=target.r+dr,c=target.c+dc;while(inB(r,c)){const p=g[r][c]; if(p){ if(p.c===by&&(p.t==="r"||p.t==="q"))return true; break;} r+=dr;c+=dc;}}
+  for(const [dr,dc] of BD){let r=target.r+dr,c=target.c+dc;while(inB(r,c)){const p=g[r][c]; if(p){ if(p.c===by&&(p.t==="b"||p.t==="q"))return true; break;} r+=dr;c+=dc;}}
+  // pawns
+  const wr=target.r+1, br=target.r-1;
+  for(const dc of [-1,1]){const c=target.c+dc; if(inB(wr,c)){const p=g[wr][c]; if(p&&p.c==="w"&&p.t==="p"&&by==="w")return true;}}
+  for(const dc of [-1,1]){const c=target.c+dc; if(inB(br,c)){const p=g[br][c]; if(p&&p.c==="b"&&p.t==="p"&&by==="b")return true;}}
+  for(let dr=-1;dr<=1;dr++)for(let dc=-1;dc<=1;dc++){
+    if(!dr&&!dc)continue;const r=target.r+dr,c=target.c+dc;if(inB(r,c)){const p=g[r][c]; if(p&&p.c===by&&p.t==="k")return true;}
+  }
+  return false;
+}
+function inCheck(boards,color){ const k=findKing(boards,color); if(!k)return false; const e=color==="w"?"b":"w"; return isAtt(boards,k.board,k.sq,e); }
+
+/* ===== 評価 ===== */
+function evalB(boards,side){let s=0; for(const id of ["A","B"])for(let r=0;r<8;r++)for(let c=0;c<8;c++){const p=boards[id][r][c]; if(!p)continue; s+=p.c===side?PIECE_VALUE[p.t]:-PIECE_VALUE[p.t];} return s;}
+
+/* ===== ムーブ生成（キャスリング/EP含む、アリス用の後段フィルタあり） ===== */
+function genPseudo(boards,flags,board,sq,p){
+  const g=boards[board], e=p.c==="w"?"b":"w", M=[];
+  if(p.t==="p"){
+    const dir=p.c==="w"?-1:1, start=p.c==="w"?6:1;
+    const one={r:sq.r+dir,c:sq.c};
+    if(inB(one.r,one.c)&&!g[one.r][one.c]){
+      M.push({kind:"normal",from:sq,to:one,fromBoard:board,capture:false});
+      const two={r:sq.r+2*dir,c:sq.c};
+      if(sq.r===start&&inB(two.r,two.c)&&!g[two.r][two.c]) M.push({kind:"normal",from:sq,to:two,fromBoard:board,capture:false});
+    }
+    for(const dc of [-1,1]){const cap={r:sq.r+dir,c:sq.c+dc}; if(inB(cap.r,cap.c)){const t=g[cap.r][cap.c]; if(t&&t.c===e) M.push({kind:"normal",from:sq,to:cap,fromBoard:board,capture:true});}}
+    // en passant
+    if(flags.ep && flags.ep.board===board){
+      const ep=flags.ep;
+      if(ep.sq.r===sq.r+dir && Math.abs(ep.sq.c-sq.c)===1){
+        M.push({kind:"enpassant",from:sq,to:ep.sq,fromBoard:board,capture:true});
+      }
+    }
+  } else if(p.t==="n"){
+    for(const [dr,dc] of KN){const r=sq.r+dr,c=sq.c+dc;if(!inB(r,c))continue;const t=g[r][c]; if(!t||t.c!==p.c) M.push({kind:"normal",from:sq,to:{r,c},fromBoard:board,capture:!!t});}
+  } else if(p.t==="b"||p.t==="r"||p.t==="q"){
+    const dirs = p.t==="b"?BD : p.t==="r"?RD : [...BD,...RD];
+    for(const [dr,dc] of dirs){let r=sq.r+dr,c=sq.c+dc;while(inB(r,c)){const t=g[r][c]; if(!t) M.push({kind:"normal",from:sq,to:{r,c},fromBoard:board,capture:false}); else { if(t.c!==p.c) M.push({kind:"normal",from:sq,to:{r,c},fromBoard:board,capture:true}); break;} r+=dr;c+=dc;}}
+  } else if(p.t==="k"){
+    for(let dr=-1;dr<=1;dr++)for(let dc=-1;dc<=1;dc++){
+      if(!dr&&!dc)continue; const r=sq.r+dr,c=sq.c+dc; if(!inB(r,c))continue;
+      const t=g[r][c]; if(!t||t.c!==p.c) M.push({kind:"normal",from:sq,to:{r,c},fromBoard:board,capture:!!t});
+    }
+    // Castling（同一盤内で安全＆空き、かつ反対盤の着地が空）
+    if(!flags.moved.has(p.id) && !inCheck(boards,p.c)){
+      const rank=sq.r, enemy=p.c==="w"?"b":"w", ob=otherB(board);
+      // O-O
+      const rookH=g[rank][7];
+      if(rookH&&rookH.c===p.c&&rookH.t==="r"&&!flags.moved.has(rookH.id)){
+        const path = !g[rank][5]&&!g[rank][6];
+        const safe = !isAtt(boards,board,{r:rank,c:5},enemy) && !isAtt(boards,board,{r:rank,c:6},enemy);
+        const destFree = !boards[ob][rank][6] && !boards[ob][rank][5];
+        if(path && safe && destFree) M.push({kind:"castle_kingside",from:sq,to:{r:rank,c:6},fromBoard:board,capture:false});
+      }
+      // O-O-O
+      const rookA=g[rank][0];
+      if(rookA&&rookA.c===p.c&&rookA.t==="r"&&!flags.moved.has(rookA.id)){
+        const path = !g[rank][1]&&!g[rank][2]&&!g[rank][3];
+        const safe = !isAtt(boards,board,{r:rank,c:3},enemy) && !isAtt(boards,board,{r:rank,c:2},enemy);
+        const destFree = !boards[ob][rank][2] && !boards[ob][rank][3];
+        if(path && safe && destFree) M.push({kind:"castle_queenside",from:sq,to:{r:rank,c:2},fromBoard:board,capture:false});
+      }
+    }
+  }
+  return M;
+}
+
+/* ===== ムーブ適用（ワープ処理を含む） ===== */
+function applyMove(boards,flags,mv){
+  const next=cloneBoards(boards), moved=new Set(flags.moved); let ep=null;
+  const ob=otherB(mv.fromBoard);
+  const moving=next[mv.fromBoard][mv.from.r][mv.from.c];
+  if(!moving) return {boards,flags};
+  const clear=(b,s)=>next[b][s.r][s.c]=null;
+  const place=(p,b,s)=>next[b][s.r][s.c]=p;
+
+  clear(mv.fromBoard,mv.from);
+
+  if(mv.kind==="enpassant"){
+    if(flags.ep) clear(mv.fromBoard, flags.ep.pawnSq); // 取るのは同盤に残っている相手ポーン
+  } else {
+    clear(mv.fromBoard,mv.to); // 通常の取りなら to を空に
+  }
+
+  if(mv.kind==="castle_kingside"||mv.kind==="castle_queenside"){
+    const rank=mv.to.r;
+    const rookFrom = mv.kind==="castle_kingside"? {r:rank,c:7} : {r:rank,c:0};
+    const rookDest = mv.kind==="castle_kingside"? {r:rank,c:5} : {r:rank,c:3};
+    const rook = boards[mv.fromBoard][rookFrom.r][rookFrom.c];
+    place({...moving}, ob, mv.to);
+    place({...rook}, ob, rookDest);
+    clear(mv.fromBoard, rookFrom);
+    moved.add(moving.id); moved.add(rook.id);
+    return {boards:next, flags:{moved, ep:null}};
+  }
+
+  // 昇格
+  let placed={...moving};
+  if(mv.promotion) placed={...placed,t:mv.promotion};
+  place(placed, ob, mv.to);
+  moved.add(moving.id);
+
+  // EP 権
+  if(moving.t==="p"){
+    const start=moving.c==="w"?6:1;
+    if(Math.abs(mv.to.r - mv.from.r)===2 && mv.from.r===start){
+      ep={board:mv.fromBoard, sq:{r:(mv.to.r+mv.from.r)/2,c:mv.from.c}, pawnId:moving.id, pawnSq:mv.to};
+    } else ep=null;
+  } else ep=null;
+
+  return {boards:next, flags:{moved, ep}};
+}
+
+/* ===== 合法手（アリスの“反対盤が空”＋自己チェック回避） ===== */
+function genLegal(state,side){
+  const {boards,flags}=state, L=[];
+  for(const id of ["A","B"])for(let r=0;r<8;r++)for(let c=0;c<8;c++){
+    const p=boards[id][r][c]; if(!p||p.c!==side)continue;
+    for(const mv of genPseudo(boards,flags,id,{r,c},p)){
+      const ob=otherB(mv.fromBoard);
+      if(mv.kind==="castle_kingside"||mv.kind==="castle_queenside"){
+        const rank=mv.to.r, rc=mv.kind==="castle_kingside"?5:3;
+        if(boards[ob][rank][mv.to.c] || boards[ob][rank][rc]) continue;
+      } else {
+        if(boards[ob][mv.to.r][mv.to.c]) continue;
+      }
+      const test=applyMove(boards,flags,mv);
+      if(!inCheck(test.boards,side)) L.push(mv);
+    }
+  }
+  return L;
+}
+
+/* ===== 簡易AI（ランダム/貪欲） ===== */
+function pickAI(state,side,mode){
+  const L=genLegal(state,side); if(!L.length) return null;
+  if(mode==="random") return L[Math.random()*L.length|0];
+  // greedy
+  let best=-1e18, pick=L[0];
+  for(const mv of L){ const sc=evalB(applyMove(state.boards,state.flags,mv).boards, side); if(sc>best){best=sc; pick=mv;} }
+  return pick;
+}
+
+/* ===== BoardとApp ===== */
+function BoardView({ id, grid, selected, targets, onClick, flip }) {
+  const rows=[0,1,2,3,4,5,6,7], cols=[0,1,2,3,4,5,6,7];
+  return (
+    <div className="inline-block">
+      <div className="grid grid-cols-8 border-4 border-neutral-800 rounded-xl overflow-hidden shadow-xl">
+        {rows.map(r=>(
+          <React.Fragment key={r}>
+            {cols.map(c=>{
+              const rr=flip?7-r:r;
+              const p=grid[rr][c];
+              const dark=(rr+c)%2===1;
+              const isSel=selected && selected.r===rr && selected.c===c;
+              const isTarget=targets.some(s=>s.r===rr && s.c===c);
+              return (
+                <button
+                  key={c+":"+rr}
+                  onClick={()=>onClick(rr,c)}
+                  className={`sq flex items-center justify-center text-2xl select-none relative ${dark?'bg-emerald-700/70':'bg-emerald-200'} ${isSel?'ring-4 ring-yellow-400':''}`}
+                  title={`${id} ${files[c]}${8-rr}`}
+                >
+                  {isTarget && <span className="absolute w-3 h-3 rounded-full bg-black/30" />}
+                  {p && <span className={p.c==='w'?'text-white drop-shadow':'text-black'}>{UNICODE[p.t][p.c]}</span>}
+                </button>
+              );
+            })}
+          </React.Fragment>
+        ))}
+      </div>
+      <div className="flex justify-between mt-1 text-[10px] opacity-60">
+        {files.split("").map((f,i)=>(<span key={f} className="sq flex-1 text-center">{flip?files[7-i]:f}</span>))}
+      </div>
+    </div>
+  );
+}
+
+function App(){
+  const [boards,setBoards]=useState(initBoards());
+  const [flags,setFlags]=useState({moved:new Set(), ep:null});
+  const [turn,setTurn]=useState("w");
+  const [sideHuman,setSideHuman]=useState("w");
+  const [aiMode,setAiMode]=useState("greedy"); // greedy / random
+  const [selected,setSelected]=useState(null);
+  const [targets,setTargets]=useState([]);
+  const [hist,setHist]=useState([]);
+  const [flip,setFlip]=useState(false);
+  const [promo,setPromo]=useState(null); // { mv, piece }
+
+  const state={boards,flags};
+  const inC=useMemo(()=>({w:inCheck(boards,"w"), b:inCheck(boards,"b")}),[boards]);
+
+  useEffect(()=>{
+    const L=genLegal(state,turn);
+    if(!L.length){
+      const check=inCheck(boards,turn);
+      setHist(h=>[...h, check? (turn==="w"?"W":"B")+": (checkmated)": (turn==="w"?"W":"B")+": stalemate"]);
+    }
+  },[boards,turn]);
+
+  // AI
+  useEffect(()=>{
+    const ai=sideHuman==="w"?"b":"w";
+    if(turn===ai && !promo){
+      const mv=pickAI(state,ai,aiMode);
+      if(!mv) return;
+      const mv2 = needPromo(mv,boards) ? {...mv, promotion:"q"} : mv; // AIは自動クイーン
+      doMove(mv2, ai);
+    }
+  },[turn,sideHuman,aiMode,promo]);
+
+  function needPromo(mv,b){
+    if(mv.kind!=="normal") return false;
+    const p=b[mv.fromBoard][mv.from.r][mv.from.c];
+    if(!p || p.t!=="p") return false;
+    return (p.c==="w" && mv.to.r===0) || (p.c==="b" && mv.to.r===7);
+  }
+
+  function pushHist(mv,prev,who){
+    const ob=otherB(mv.fromBoard);
+    if(mv.kind==="castle_kingside") return setHist(h=>[...h, (who==='w'?'W: ':'B: ') + 'K O-O ⟶ '+ob]);
+    if(mv.kind==="castle_queenside") return setHist(h=>[...h, (who==='w'?'W: ':'B: ') + 'K O-O-O ⟶ '+ob]);
+    if(mv.kind==="enpassant") return setHist(h=>[...h, (who==='w'?'W: ':'B: ')+`P ${algebra(mv.from)}x${algebra(mv.to)} e.p. ⟶ ${ob}`]);
+    const piece=prev[mv.fromBoard][mv.from.r][mv.from.c];
+    const cap=prev[mv.fromBoard][mv.to.r][mv.to.c]?'x':'-';
+    const pro=mv.promotion?`=${mv.promotion.toUpperCase()}`:'';
+    setHist(h=>[...h,(who==='w'?'W: ':'B: ')+`${piece.t.toUpperCase()} ${algebra(mv.from)}${cap}${algebra(mv.to)}${pro} ⟶ ${ob}`]);
+  }
+
+  function doMove(mv, who){
+    if(needPromo(mv,boards) && !mv.promotion){
+      const piece=boards[mv.fromBoard][mv.from.r][mv.from.c];
+      setPromo({mv,piece}); // 昇格選択モーダルを出す
+      return;
+    }
+    const res=applyMove(boards,flags,mv);
+    pushHist(mv,boards,who);
+    setBoards(res.boards);
+    setFlags(res.flags);
+    setSelected(null); setTargets([]);
+    setTurn(who==='w'?'b':'w');
+  }
+
+  function click(board,r,c){
+    if(promo) return;
+    const human=sideHuman;
+    if(turn!==human) return;
+    if(selected){
+      const mv = genLegal(state,human).find(m=>m.fromBoard===board && m.from.r===selected.r && m.from.c===selected.c && m.to.r===r && m.to.c===c);
+      if(mv){ doMove(mv,human); return; }
+    }
+    const p=boards[board][r][c];
+    if(p && p.c===human){
+      const L=genLegal(state,human).filter(m=>m.fromBoard===board && m.from.r===r && m.from.c===c);
+      setSelected({r,c}); setTargets(L.map(m=>m.to));
+    } else { setSelected(null); setTargets([]); }
+  }
+
+  function reset(you=sideHuman){
+    NEXT_ID=1;
+    setBoards(initBoards());
+    setFlags({moved:new Set(), ep:null});
+    setTurn("w");
+    setSelected(null); setTargets([]); setHist([]);
+    setPromo(null); setSideHuman(you);
+  }
+
+  return (
+    <div className="max-w-screen-sm mx-auto">
+      <header className="flex flex-wrap items-center justify-between gap-2 p-2">
+        <h1 className="font-bold">Alice Chess — Two Boards</h1>
+        <div className="flex items-center gap-2">
+          <select className="border rounded px-2 py-1" value={sideHuman} onChange={e=>reset(e.target.value)}>
+            <option value="w">White</option><option value="b">Black</option>
+          </select>
+          <select className="border rounded px-2 py-1" value={aiMode} onChange={e=>setAiMode(e.target.value)}>
+            <option value="greedy">Greedy</option><option value="random">Random</option>
+          </select>
+          <label className="text-sm flex items-center gap-1"><input type="checkbox" checked={flip} onChange={e=>setFlip(e.target.checked)} />Flip</label>
+          <button className="rounded px-3 py-1 bg-black text-white" onClick={()=>reset(sideHuman)}>New</button>
+        </div>
+      </header>
+
+      <div className="grid grid-cols-1 gap-3 p-2">
+        <div>
+          <div className="flex items-center justify-between mb-1">
+            <div className="font-semibold">Board A</div>
+            {(inC.w||inC.b) && <div className="text-xs px-2 py-0.5 rounded bg-amber-200">Check</div>}
+          </div>
+          <BoardView id="A" grid={boards.A} selected={selected} targets={targets} onClick={(r,c)=>click("A",r,c)} flip={flip} />
+        </div>
+        <div>
+          <div className="flex items-center justify-between mb-1">
+            <div className="font-semibold">Board B</div>
+            {(inC.w||inC.b) && <div className="text-xs px-2 py-0.5 rounded bg-amber-200">Check</div>}
+          </div>
+          <BoardView id="B" grid={boards.B} selected={selected} targets={targets} onClick={(r,c)=>click("B",r,c)} flip={flip} />
+        </div>
+      </div>
+
+      <section className="p-2">
+        <div className="text-sm font-semibold mb-1">Moves</div>
+        <div className="border rounded p-2 h-40 overflow-auto text-sm bg-white/50">
+          {hist.length
+            ? <ol className="list-decimal list-inside space-y-0.5">{hist.map((h,i)=><li key={i} className="font-mono">{h}</li>)}</ol>
+            : <div className="opacity-60">No moves yet.</div>}
+        </div>
+      </section>
+
+      {/* 昇格選択モーダル */}
+      {promo && (
+        <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
+          <div className="bg-white rounded-2xl p-4 shadow-xl w-64">
+            <div className="font-semibold mb-2">昇格コマを選択</div>
+            <div className="grid grid-cols-4 gap-2">
+              {["q","r","b","n"].map(pt=>(
+                <button key={pt}
+                  onClick={()=>{ const mv={...promo.mv, promotion:pt}; setPromo(null); doMove(mv, turn); }}
+                  className="border rounded-xl p-3 text-3xl hover:bg-neutral-100">
+                  {UNICODE[pt][promo.piece.c]}
+                </button>
+              ))}
+            </div>
+            <button onClick={()=>setPromo(null)} className="mt-3 text-sm text-neutral-500 underline">キャンセル</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>
